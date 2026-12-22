@@ -4,7 +4,7 @@ name: uptime
 # meldet hängende Dienste; dieser Check meldet, wenn der ganze VPS,
 # Caddy oder der Relay-Prozess nicht mehr erreichbar ist.
 # 403 auf GET ohne Challenge = Relay-Prozess antwortet. 502/504 = Relay aus,
-# 000 = VPS oder Caddy weg.
+# 000 = VPS oder Caddy weg. Alarm erst, wenn zwei Läufe hintereinander scheitern.
 
 on:
   schedule:
@@ -60,10 +60,13 @@ jobs:
           last_alert=$(jq -r '.lastAlert // empty' state.json)
           since=$(jq -r '.since // empty' state.json)
 
-          code=000
+          fails=$(jq -r '.fails // 0' state.json)
+          code=000; rc=0
           for i in 1 2 3; do
-            code=$(curl -s -o /dev/null -m 20 -w "%{http_code}" "$URL" || true)
+            rc=0
+            code=$(curl -s -o /dev/null -m 20 -w "%{http_code}" "$URL") || rc=$?
             case "$code" in 2*|4*) break ;; esac
+            echo "versuch $i: status $code curl $rc"
             if [ "$i" -lt 3 ]; then sleep "${RETRY_SLEEP:-40}"; fi
           done
           echo "status $code"
@@ -78,14 +81,23 @@ jobs:
               ;;
             *)
               [ -n "$since" ] || since=$now
-              if [ -z "$last_alert" ] || [ $(( now - last_alert )) -ge 21600 ]; then
-                if [ "$code" = "000" ]; then grund="VPS oder Caddy antwortet nicht"; else grund="Relay-Prozess antwortet nicht (HTTP $code)"; fi
+              fails=$(( fails + 1 ))
+              # Erst ab dem zweiten gescheiterten Lauf melden: einzelne
+              # Netzaussetzer zwischen GitHub und VPS sind kein Ausfall.
+              if [ "$fails" -ge 2 ] && { [ -z "$last_alert" ] || [ $(( now - last_alert )) -ge 21600 ]; }; then
+                case "$rc" in
+                  6) grund="Name lässt sich nicht auflösen (DNS)" ;;
+                  7) grund="Verbindung abgelehnt, VPS oder Caddy aus" ;;
+                  28) grund="keine Antwort (Timeout), VPS vermutlich weg" ;;
+                  35|60) grund="TLS-Fehler bei Caddy" ;;
+                  *) if [ "$code" = "000" ]; then grund="VPS oder Caddy antwortet nicht (curl $rc)"; else grund="Relay-Prozess antwortet nicht (HTTP $code)"; fi ;;
+                esac
                 mins=$(( (now - since) / 60 ))
                 send "🚨 Reel Relay von außen nicht erreichbar: ${grund}, seit ca. ${mins} min. Prüfen: ssh nikita@os.nikitasapunov.de, dann systemctl --user status reel-relay" \
                   && last_alert=$now
               fi
-              jq -n --argjson s "$since" --arg l "$last_alert" \
-                '{since:$s} + (if $l == "" then {} else {lastAlert:($l|tonumber)} end)' > state.json
+              jq -n --argjson s "$since" --argjson f "$fails" --arg l "$last_alert" \
+                '{since:$s, fails:$f} + (if $l == "" then {} else {lastAlert:($l|tonumber)} end)' > state.json
               ;;
           esac
 
