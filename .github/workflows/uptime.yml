@@ -70,6 +70,12 @@ jobs:
             if [ "$i" -lt 3 ]; then sleep "${RETRY_SLEEP:-40}"; fi
           done
           echo "status $code"
+          case "$code" in 2*|4*) ;; *)
+            # Gegenprobe: liegt es am Runner-Netz oder am VPS?
+            echo "runner $(curl -s -m 10 https://api.ipify.org || echo ?)"
+            echo "kontrolle github $(curl -s -o /dev/null -m 10 -w "%{http_code}" https://api.github.com || true)"
+            echo "kontrolle vps-ip $(curl -s -o /dev/null -m 10 -w "%{http_code}" http://187.124.15.234/ || true)"
+          ;; esac
 
           case "$code" in
             2*|4*)
