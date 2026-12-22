@@ -1,0 +1,105 @@
+name: uptime
+
+# Check von außen für Reel Relay auf dem VPS. Der Wächter auf dem VPS
+# meldet hängende Dienste; dieser Check meldet, wenn der ganze VPS,
+# Caddy oder der Relay-Prozess nicht mehr erreichbar ist.
+# 403 auf GET ohne Challenge = Relay-Prozess antwortet. 502/504 = Relay aus,
+# 000 = VPS oder Caddy weg.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Testnachricht an Telegram schicken"
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Zustand laden
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Prüfen
+        env:
+          URL: https://os.nikitasapunov.de/webhooks/instagram
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_ALERT: ${{ inputs.test_alert }}
+        run: |
+          set -u
+          send() {
+            tg=$(curl -s -m 15 -o /dev/null -w "%{http_code}" \
+              "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" || true)
+            echo "telegram $tg"
+            [ "$tg" = "200" ]
+          }
+          if [ "${TEST_ALERT:-false}" = "true" ]; then
+            send "🧪 Uptime-Check von außen: Testnachricht, Relay-Check läuft." || true
+          fi
+
+          [ -f state.json ] || echo '{}' > state.json
+          now=$(date -u +%s)
+          last_alert=$(jq -r '.lastAlert // empty' state.json)
+          since=$(jq -r '.since // empty' state.json)
+
+          code=000
+          for i in 1 2 3; do
+            code=$(curl -s -o /dev/null -m 20 -w "%{http_code}" "$URL" || true)
+            case "$code" in 2*|4*) break ;; esac
+            if [ "$i" -lt 3 ]; then sleep "${RETRY_SLEEP:-40}"; fi
+          done
+          echo "status $code"
+
+          case "$code" in
+            2*|4*)
+              if [ -n "$last_alert" ]; then
+                mins=$(( (now - ${since:-$now}) / 60 ))
+                send "✅ Reel Relay von außen wieder erreichbar (nach ca. ${mins} min)." || true
+              fi
+              echo '{}' > state.json
+              ;;
+            *)
+              [ -n "$since" ] || since=$now
+              if [ -z "$last_alert" ] || [ $(( now - last_alert )) -ge 21600 ]; then
+                if [ "$code" = "000" ]; then grund="VPS oder Caddy antwortet nicht"; else grund="Relay-Prozess antwortet nicht (HTTP $code)"; fi
+                mins=$(( (now - since) / 60 ))
+                send "🚨 Reel Relay von außen nicht erreichbar: ${grund}, seit ca. ${mins} min. Prüfen: ssh nikita@os.nikitasapunov.de, dann systemctl --user status reel-relay" \
+                  && last_alert=$now
+              fi
+              jq -n --argjson s "$since" --arg l "$last_alert" \
+                '{since:$s} + (if $l == "" then {} else {lastAlert:($l|tonumber)} end)' > state.json
+              ;;
+          esac
+
+      - name: Zustand speichern
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+
+      # GitHub schaltet geplante Läufe in Repos ohne Commits nach 60 Tagen ab.
+      # Erneutes Aktivieren setzt diese Frist zurück.
+      - name: Zeitplan wach halten
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/uptime.yml/enable" || true
