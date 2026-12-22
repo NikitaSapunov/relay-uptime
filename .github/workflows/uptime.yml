@@ -4,7 +4,12 @@ name: uptime
 # meldet hängende Dienste; dieser Check meldet, wenn der ganze VPS,
 # Caddy oder der Relay-Prozess nicht mehr erreichbar ist.
 # 403 auf GET ohne Challenge = Relay-Prozess antwortet. 502/504 = Relay aus,
-# 000 = VPS oder Caddy weg. Alarm erst, wenn zwei Läufe hintereinander scheitern.
+# 000 = VPS oder Caddy weg.
+#
+# Drei Runner prüfen parallel, weil einzelne GitHub-Runner (22.12.2026:
+# AWS-Netz 3.42.x) den VPS gar nicht erreichen. Ein Lauf gilt erst als
+# gescheitert, wenn alle drei scheitern; Alarm erst nach zwei solchen
+# Läufen in Folge.
 
 on:
   schedule:
@@ -25,10 +30,45 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
     steps:
+      - name: Abrufen
+        env:
+          URL: https://os.nikitasapunov.de/webhooks/instagram
+        run: |
+          code=000; rc=0
+          for i in 1 2; do
+            rc=0
+            code=$(curl -s -o /dev/null -m 20 -w "%{http_code}" "$URL") || rc=$?
+            case "$code" in 2*|4*) break ;; esac
+            echo "versuch $i: status $code curl $rc"
+            if [ "$i" -lt 2 ]; then sleep 30; fi
+          done
+          echo "status $code curl $rc"
+          echo "$code $rc" > probe.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.n }}
+          path: probe.txt
+          retention-days: 1
+
+  bewerten:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: probe-*
+          path: probes
+
       - name: Zustand laden
         uses: actions/cache/restore@v4
         with:
@@ -36,9 +76,8 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Prüfen
+      - name: Bewerten
         env:
-          URL: https://os.nikitasapunov.de/webhooks/instagram
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
           TEST_ALERT: ${{ inputs.test_alert }}
@@ -59,53 +98,47 @@ jobs:
           now=$(date -u +%s)
           last_alert=$(jq -r '.lastAlert // empty' state.json)
           since=$(jq -r '.since // empty' state.json)
-
           fails=$(jq -r '.fails // 0' state.json)
-          code=000; rc=0
-          for i in 1 2 3; do
-            rc=0
-            code=$(curl -s -o /dev/null -m 20 -w "%{http_code}" "$URL") || rc=$?
-            case "$code" in 2*|4*) break ;; esac
-            echo "versuch $i: status $code curl $rc"
-            if [ "$i" -lt 3 ]; then sleep "${RETRY_SLEEP:-40}"; fi
-          done
-          echo "status $code"
-          case "$code" in 2*|4*) ;; *)
-            # Gegenprobe: liegt es am Runner-Netz oder am VPS?
-            echo "runner $(curl -s -m 10 https://api.ipify.org || echo ?)"
-            echo "kontrolle github $(curl -s -o /dev/null -m 10 -w "%{http_code}" https://api.github.com || true)"
-            echo "kontrolle vps-ip $(curl -s -o /dev/null -m 10 -w "%{http_code}" http://187.124.15.234/ || true)"
-          ;; esac
 
-          case "$code" in
-            2*|4*)
-              if [ -n "$last_alert" ]; then
-                mins=$(( (now - ${since:-$now}) / 60 ))
-                send "✅ Reel Relay von außen wieder erreichbar (nach ca. ${mins} min)." || true
-              fi
-              echo '{}' > state.json
-              ;;
-            *)
-              [ -n "$since" ] || since=$now
-              fails=$(( fails + 1 ))
-              # Erst ab dem zweiten gescheiterten Lauf melden: einzelne
-              # Netzaussetzer zwischen GitHub und VPS sind kein Ausfall.
-              if [ "$fails" -ge 2 ] && { [ -z "$last_alert" ] || [ $(( now - last_alert )) -ge 21600 ]; }; then
-                case "$rc" in
-                  6) grund="Name lässt sich nicht auflösen (DNS)" ;;
-                  7) grund="Verbindung abgelehnt, VPS oder Caddy aus" ;;
-                  28) grund="keine Antwort (Timeout), VPS vermutlich weg" ;;
-                  35|60) grund="TLS-Fehler bei Caddy" ;;
-                  *) if [ "$code" = "000" ]; then grund="VPS oder Caddy antwortet nicht (curl $rc)"; else grund="Relay-Prozess antwortet nicht (HTTP $code)"; fi ;;
-                esac
-                mins=$(( (now - since) / 60 ))
-                send "🚨 Reel Relay von außen nicht erreichbar: ${grund}, seit ca. ${mins} min. Prüfen: ssh nikita@os.nikitasapunov.de, dann systemctl --user status reel-relay" \
-                  && last_alert=$now
-              fi
-              jq -n --argjson s "$since" --argjson f "$fails" --arg l "$last_alert" \
-                '{since:$s, fails:$f} + (if $l == "" then {} else {lastAlert:($l|tonumber)} end)' > state.json
-              ;;
-          esac
+          # Ein Prüfer ohne Ergebnis zählt nicht als Ausfall des VPS.
+          # Gibt es kein einziges Ergebnis, lag es an GitHub.
+          ok=0; bad=0; code=000; rc=0
+          for f in probes/*/probe.txt; do
+            [ -f "$f" ] || continue
+            read -r c r < "$f"
+            case "$c" in 2*|4*) ok=$((ok + 1)) ;; *) bad=$((bad + 1)); code=$c; rc=$r ;; esac
+          done
+          echo "erreichbar $ok, gescheitert $bad"
+          if [ $((ok + bad)) -eq 0 ]; then
+            echo "keine Prüfergebnisse, Zustand bleibt"
+            exit 0
+          fi
+
+          if [ "$ok" -gt 0 ]; then
+            if [ -n "$last_alert" ]; then
+              mins=$(( (now - ${since:-$now}) / 60 ))
+              send "✅ Reel Relay von außen wieder erreichbar (nach ca. ${mins} min)." || true
+            fi
+            echo '{}' > state.json
+            exit 0
+          fi
+
+          [ -n "$since" ] || since=$now
+          fails=$(( fails + 1 ))
+          if [ "$fails" -ge 2 ] && { [ -z "$last_alert" ] || [ $(( now - last_alert )) -ge 21600 ]; }; then
+            case "$rc" in
+              6) grund="Name lässt sich nicht auflösen (DNS)" ;;
+              7) grund="Verbindung abgelehnt, VPS oder Caddy aus" ;;
+              28) grund="keine Antwort (Timeout), VPS vermutlich weg" ;;
+              35|60) grund="TLS-Fehler bei Caddy" ;;
+              *) if [ "$code" = "000" ]; then grund="VPS oder Caddy antwortet nicht (curl $rc)"; else grund="Relay-Prozess antwortet nicht (HTTP $code)"; fi ;;
+            esac
+            mins=$(( (now - since) / 60 ))
+            send "🚨 Reel Relay von außen nicht erreichbar: ${grund}, seit ca. ${mins} min, alle ${bad} Prüfer gescheitert. Prüfen: ssh nikita@os.nikitasapunov.de, dann systemctl --user status reel-relay" \
+              && last_alert=$now
+          fi
+          jq -n --argjson s "$since" --argjson f "$fails" --arg l "$last_alert" \
+            '{since:$s, fails:$f} + (if $l == "" then {} else {lastAlert:($l|tonumber)} end)' > state.json
 
       - name: Zustand speichern
         if: always()
