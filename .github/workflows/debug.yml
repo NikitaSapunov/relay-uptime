@@ -1,0 +1,13 @@
+name: debug
+on: workflow_dispatch
+jobs:
+  d:
+    strategy:
+      matrix: { n: [1,2,3,4,5,6,7,8] }
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          ip=$(curl -s -m 10 https://api.ipify.org || echo ?)
+          a=$(curl -4 -s -o /dev/null -m 15 -w "%{http_code}" https://os.nikitasapunov.de/webhooks/instagram) || a="$a/rc$?"
+          b=$(curl -s -o /dev/null -m 15 -w "%{http_code}" http://187.124.15.234/) || b="$b/rc$?"
+          echo "ERGEBNIS ip=$ip https=$a http80=$b"
