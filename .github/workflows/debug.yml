@@ -1,0 +1,12 @@
+name: debug
+on: workflow_dispatch
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          curl -4 -sv -m 20 -o /dev/null https://os.nikitasapunov.de/webhooks/instagram 2>&1 | grep -E "Trying|Connected|HTTP/|SSL|timed|refused|error" || true
+          curl -4 -s -m 20 -o /dev/null -w "academy %{http_code}\n" https://academy.nikitasapunov.com/ || true
+          curl -s -m 20 -o /dev/null -w "ping-port80 %{http_code}\n" http://187.124.15.234/ || true
+          nc -vz -w 10 187.124.15.234 22 2>&1 || true
+          curl -s -m 10 https://api.ipify.org; echo
